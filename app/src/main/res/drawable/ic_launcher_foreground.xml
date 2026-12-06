@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top partition block -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.92"
+        android:pathData="M28,31 C28,28.8 29.8,27 32,27 L76,27 C78.2,27 80,28.8 80,31 L80,37 C80,39.2 78.2,41 76,41 L32,41 C29.8,41 28,39.2 28,37 Z" />
+    <!-- Middle partition block -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.72"
+        android:pathData="M28,47 C28,44.8 29.8,43 32,43 L76,43 C78.2,43 80,44.8 80,47 L80,53 C80,55.2 78.2,57 76,57 L32,57 C29.8,57 28,55.2 28,53 Z" />
+    <!-- Bottom partition block -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.52"
+        android:pathData="M28,63 C28,60.8 29.8,59 32,59 L76,59 C78.2,59 80,60.8 80,63 L80,69 C80,71.2 78.2,73 76,73 L32,73 C29.8,73 28,71.2 28,69 Z" />
+    <!-- Lightning flash bolt accent -->
+    <path
+        android:fillColor="#FFD60A"
+        android:strokeColor="#0047B3"
+        android:strokeWidth="2.5"
+        android:strokeLineJoin="round"
+        android:pathData="M58,24 L42,54 L54,54 L49,84 L68,50 L56,50 Z" />
+</vector>

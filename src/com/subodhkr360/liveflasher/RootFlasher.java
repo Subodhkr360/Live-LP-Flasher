@@ -42,6 +42,7 @@ public class RootFlasher {
         long numSectors;
         int targetType;
         long startSector;
+        int targetSource;
     }
 
     static class PartInfo {
@@ -182,6 +183,90 @@ public class RootFlasher {
         return hdr1M;
     }
 
+    private static List<Range> mergeRanges(List<Range> raw) {
+        if (raw.isEmpty()) return raw;
+        List<Range> sorted = new ArrayList<>(raw);
+        Collections.sort(sorted, new Comparator<Range>() {
+            @Override
+            public int compare(Range a, Range b) {
+                return Long.compare(a.start, b.start);
+            }
+        });
+        List<Range> merged = new ArrayList<>();
+        Range cur = new Range(sorted.get(0).start, sorted.get(0).end, sorted.get(0).label);
+        for (int i = 1; i < sorted.size(); i++) {
+            Range r = sorted.get(i);
+            if (r.start <= cur.end) {
+                if (r.end > cur.end) cur.end = r.end;
+            } else {
+                merged.add(cur);
+                cur = new Range(r.start, r.end, r.label);
+            }
+        }
+        merged.add(cur);
+        return merged;
+    }
+
+    private static List<Range> computeFreeGaps(List<Range> blocked, long firstSector, long lastAllowedSector) {
+        List<Range> merged = mergeRanges(blocked);
+        List<Range> gaps = new ArrayList<>();
+        long cursor = ((firstSector + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS;
+        for (Range r : merged) {
+            if (r.end <= cursor) continue;
+            long gapEnd = (r.start / 8L) * 8L;
+            if (gapEnd > cursor) {
+                gaps.add(new Range(cursor, gapEnd, "free"));
+            }
+            long next = ((r.end + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS;
+            if (next > cursor) cursor = next;
+        }
+        if (lastAllowedSector > cursor) {
+            gaps.add(new Range(cursor, (lastAllowedSector / 8L) * 8L, "free"));
+        }
+        return gaps;
+    }
+
+    /**
+     * Prefer a single contiguous free gap if available; otherwise split across multiple unmounted gaps.
+     */
+    private static List<ExtentInfo> allocateSafeExtents(List<Range> blocked, long firstSector, long lastAllowedSector, long neededSectors) {
+        List<Range> gaps = computeFreeGaps(blocked, firstSector, lastAllowedSector);
+        for (Range g : gaps) {
+            if (g.end - g.start >= neededSectors) {
+                ExtentInfo ex = new ExtentInfo();
+                ex.startSector = g.start;
+                ex.numSectors = neededSectors;
+                ex.targetType = 0;
+                ex.targetSource = 0;
+                return Collections.singletonList(ex);
+            }
+        }
+        List<Range> bySize = new ArrayList<>(gaps);
+        Collections.sort(bySize, new Comparator<Range>() {
+            @Override
+            public int compare(Range a, Range b) {
+                return Long.compare(b.end - b.start, a.end - a.start);
+            }
+        });
+        List<ExtentInfo> alloc = new ArrayList<>();
+        long rem = neededSectors;
+        for (Range g : bySize) {
+            long avail = ((g.end - g.start) / 8L) * 8L;
+            if (avail < ALIGN_SECTORS) continue;
+            long take = Math.min(avail, rem);
+            ExtentInfo ex = new ExtentInfo();
+            ex.startSector = g.start;
+            ex.numSectors = take;
+            ex.targetType = 0;
+            ex.targetSource = 0;
+            alloc.add(ex);
+            rem -= take;
+            if (rem == 0) break;
+        }
+        if (rem > 0) return null;
+        return alloc;
+    }
+
     private static void cmdInfo() throws Exception {
         String slot = getProp("ro.boot.slot_suffix");
         boolean isAOnly = slot.isEmpty();
@@ -272,30 +357,6 @@ public class RootFlasher {
                 }
             }
         }
-    }
-
-    private static long findSafeFreeStartSector(List<Range> blocked, long firstSector, long lastAllowedSector, long neededSectors) {
-        List<Range> sorted = new ArrayList<>(blocked);
-        Collections.sort(sorted, new Comparator<Range>() {
-            @Override
-            public int compare(Range a, Range b) {
-                return Long.compare(a.start, b.start);
-            }
-        });
-
-        long cursor = ((firstSector + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS;
-        for (Range r : sorted) {
-            if (r.end <= cursor) continue;
-            if (cursor + neededSectors <= r.start) {
-                return cursor;
-            }
-            long next = ((r.end + ALIGN_SECTORS - 1) / ALIGN_SECTORS) * ALIGN_SECTORS;
-            if (next > cursor) cursor = next;
-        }
-        if (cursor + neededSectors <= lastAllowedSector) {
-            return cursor;
-        }
-        return -1;
     }
 
     private static void cmdFlash(String partName, String imgPath, String backupDir) throws Exception {
@@ -389,7 +450,6 @@ public class RootFlasher {
             List<Range> blocked = new ArrayList<>(dmRanges);
             int targetPartIdx = -1;
             int targetGroupIdx = -1;
-            int targetNei = -1;
 
             for (int i = 0; i < pNum0; i++) {
                 int po = tbl0 + pOff0 + i * pSz0;
@@ -400,7 +460,6 @@ public class RootFlasher {
                 if (name.equals(partName)) {
                     targetPartIdx = i;
                     targetGroupIdx = gi;
-                    targetNei = nei;
                 } else {
                     for (int j = 0; j < nei; j++) {
                         int eo = tbl0 + eOff0 + (fei + j) * eSz0;
@@ -416,9 +475,6 @@ public class RootFlasher {
 
             if (targetPartIdx < 0) {
                 throw new RuntimeException("Partition not found in super: " + partName);
-            }
-            if (targetNei != 1) {
-                throw new RuntimeException("Partition " + partName + " has " + targetNei + " extents (expected 1).");
             }
 
             long groupMaxBytes = bb.getLong(tbl0 + gOff0 + targetGroupIdx * gSz0 + 40);
@@ -436,30 +492,38 @@ public class RootFlasher {
                     }
                 }
                 if (groupUsedBytes > groupMaxBytes) {
-                    throw new RuntimeException("Exceeds group max size (" + groupUsedBytes + " > " + groupMaxBytes + ")");
+                    throw new RuntimeException("Exceeds group max size (" + (groupUsedBytes / (1024 * 1024)) + " MB > " + (groupMaxBytes / (1024 * 1024)) + " MB)");
                 }
             }
 
-            long targetSector = findSafeFreeStartSector(blocked, firstLogicalSector, lastAllowedSector, neededSectors);
-            if (targetSector < 0) {
-                throw new RuntimeException("Not enough unmounted free space in super for " + (imgSize / (1024 * 1024)) + " MB!");
+            List<ExtentInfo> newExtents = allocateSafeExtents(blocked, firstLogicalSector, lastAllowedSector, neededSectors);
+            if (newExtents == null || newExtents.isEmpty()) {
+                throw new RuntimeException("Not enough unmounted free space in super for " + (imgSize / (1024 * 1024)) + " MB (reboot first to release old mounted sectors).");
             }
-            System.out.println("LOG|Allocated safe unmounted sector range: " + targetSector + " .. " + (targetSector + neededSectors));
+            for (int k = 0; k < newExtents.size(); k++) {
+                ExtentInfo ex = newExtents.get(k);
+                System.out.println("LOG|Allocated extent #" + (k + 1) + ": sectors " + ex.startSector + " .. " + (ex.startSector + ex.numSectors));
+            }
 
-            long targetByteOffset = targetSector * 512L;
-            System.out.println("LOG|Writing " + partName + " at offset " + targetByteOffset + "...");
-            raf.seek(targetByteOffset);
             long written = 0;
             lastPct = -1;
             try (FileInputStream fis = new FileInputStream(imgFile)) {
-                int n;
-                while ((n = fis.read(ioBuf)) > 0) {
-                    raf.write(ioBuf, 0, n);
-                    written += n;
-                    int pct = (int) ((written * 100L) / imgSize);
-                    if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                        System.out.println("PROGRESS|Writing|" + pct);
-                        lastPct = pct;
+                for (ExtentInfo ex : newExtents) {
+                    long exBytes = ex.numSectors * 512L;
+                    raf.seek(ex.startSector * 512L);
+                    long rem = exBytes;
+                    while (rem > 0) {
+                        int toRead = (int) Math.min(ioBuf.length, rem);
+                        int n = fis.read(ioBuf, 0, toRead);
+                        if (n <= 0) throw new RuntimeException("Unexpected EOF reading " + imgPath);
+                        raf.write(ioBuf, 0, n);
+                        rem -= n;
+                        written += n;
+                        int pct = (int) ((written * 100L) / imgSize);
+                        if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                            System.out.println("PROGRESS|Writing|" + pct);
+                            lastPct = pct;
+                        }
                     }
                 }
             }
@@ -467,20 +531,23 @@ public class RootFlasher {
 
             System.out.println("LOG|Verifying written image SHA-256...");
             MessageDigest devMd = MessageDigest.getInstance("SHA-256");
-            raf.seek(targetByteOffset);
-            long rem = imgSize;
             long verified = 0;
             lastPct = -1;
-            while (rem > 0) {
-                int toRead = (int) Math.min(ioBuf.length, rem);
-                raf.readFully(ioBuf, 0, toRead);
-                devMd.update(ioBuf, 0, toRead);
-                rem -= toRead;
-                verified += toRead;
-                int pct = (int) ((verified * 100L) / imgSize);
-                if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                    System.out.println("PROGRESS|Verifying|" + pct);
-                    lastPct = pct;
+            for (ExtentInfo ex : newExtents) {
+                long exBytes = ex.numSectors * 512L;
+                raf.seek(ex.startSector * 512L);
+                long rem = exBytes;
+                while (rem > 0) {
+                    int toRead = (int) Math.min(ioBuf.length, rem);
+                    raf.readFully(ioBuf, 0, toRead);
+                    devMd.update(ioBuf, 0, toRead);
+                    rem -= toRead;
+                    verified += toRead;
+                    int pct = (int) ((verified * 100L) / imgSize);
+                    if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                        System.out.println("PROGRESS|Verifying|" + pct);
+                        lastPct = pct;
+                    }
                 }
             }
             String devSha = toHex(devMd.digest());
@@ -505,20 +572,81 @@ public class RootFlasher {
                 }
 
                 int pOff = bb.getInt(off + 80);
+                int pNum = bb.getInt(off + 84);
                 int pSz = bb.getInt(off + 88);
                 int eOff = bb.getInt(off + 92);
                 int eSz = bb.getInt(off + 100);
+                int gOff = bb.getInt(off + 104);
+                int gNum = bb.getInt(off + 108);
+                int gSz = bb.getInt(off + 112);
+                int bOff = bb.getInt(off + 116);
+                int bNum = bb.getInt(off + 120);
+                int bSz = bb.getInt(off + 124);
 
-                int po = tblStart + pOff + targetPartIdx * pSz;
-                int fei = bb.getInt(po + 40);
-                int eo = tblStart + eOff + fei * eSz;
+                byte[] partsBytes = Arrays.copyOfRange(hdr1M, tblStart + pOff, tblStart + pOff + pNum * pSz);
+                byte[] groupsBytes = Arrays.copyOfRange(hdr1M, tblStart + gOff, tblStart + gOff + gNum * gSz);
+                byte[] bdevsBytes = Arrays.copyOfRange(hdr1M, tblStart + bOff, tblStart + bOff + bNum * bSz);
 
-                bb.putLong(eo, neededSectors);
-                bb.putInt(eo + 8, 0);
-                bb.putLong(eo + 12, targetSector);
-                bb.putInt(eo + 20, 0);
+                ByteBuffer pBuf = ByteBuffer.wrap(partsBytes).order(ByteOrder.LITTLE_ENDIAN);
+                List<ExtentInfo> rebuiltExtents = new ArrayList<>();
+                for (int i = 0; i < pNum; i++) {
+                    int po = i * pSz;
+                    int oldFei = pBuf.getInt(po + 40);
+                    int oldNei = pBuf.getInt(po + 44);
+                    int newFei = rebuiltExtents.size();
+                    if (i == targetPartIdx) {
+                        rebuiltExtents.addAll(newExtents);
+                        pBuf.putInt(po + 40, newFei);
+                        pBuf.putInt(po + 44, newExtents.size());
+                    } else {
+                        for (int j = 0; j < oldNei; j++) {
+                            int eo = tblStart + eOff + (oldFei + j) * eSz;
+                            ExtentInfo ex = new ExtentInfo();
+                            ex.numSectors = bb.getLong(eo);
+                            ex.targetType = bb.getInt(eo + 8);
+                            ex.startSector = bb.getLong(eo + 12);
+                            ex.targetSource = bb.getInt(eo + 20);
+                            rebuiltExtents.add(ex);
+                        }
+                        pBuf.putInt(po + 40, newFei);
+                        pBuf.putInt(po + 44, oldNei);
+                    }
+                }
 
-                byte[] newTchk = sha256(hdr1M, tblStart, tsz);
+                byte[] extBytes = new byte[rebuiltExtents.size() * eSz];
+                ByteBuffer eBuf = ByteBuffer.wrap(extBytes).order(ByteOrder.LITTLE_ENDIAN);
+                for (int j = 0; j < rebuiltExtents.size(); j++) {
+                    ExtentInfo ex = rebuiltExtents.get(j);
+                    int eo = j * eSz;
+                    eBuf.putLong(eo, ex.numSectors);
+                    eBuf.putInt(eo + 8, ex.targetType);
+                    eBuf.putLong(eo + 12, ex.startSector);
+                    eBuf.putInt(eo + 20, ex.targetSource);
+                }
+
+                int newPOff = 0;
+                int newEOff = newPOff + partsBytes.length;
+                int newGOff = newEOff + extBytes.length;
+                int newBOff = newGOff + groupsBytes.length;
+                int newTsz = newBOff + bdevsBytes.length;
+                if (hsz + newTsz > maxMeta) {
+                    throw new RuntimeException("New LP metadata exceeds maxMeta (" + maxMeta + ")");
+                }
+
+                Arrays.fill(hdr1M, tblStart, off + maxMeta, (byte) 0);
+                System.arraycopy(partsBytes, 0, hdr1M, tblStart + newPOff, partsBytes.length);
+                System.arraycopy(extBytes, 0, hdr1M, tblStart + newEOff, extBytes.length);
+                System.arraycopy(groupsBytes, 0, hdr1M, tblStart + newGOff, groupsBytes.length);
+                System.arraycopy(bdevsBytes, 0, hdr1M, tblStart + newBOff, bdevsBytes.length);
+
+                bb.putInt(off + 44, newTsz);
+                bb.putInt(off + 80, newPOff);
+                bb.putInt(off + 92, newEOff);
+                bb.putInt(off + 96, rebuiltExtents.size());
+                bb.putInt(off + 104, newGOff);
+                bb.putInt(off + 116, newBOff);
+
+                byte[] newTchk = sha256(hdr1M, tblStart, newTsz);
                 System.arraycopy(newTchk, 0, hdr1M, off + 48, 32);
 
                 Arrays.fill(hdr1M, off + 12, off + 44, (byte) 0);
